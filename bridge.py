@@ -41,6 +41,28 @@ PRODUCT_IDS = {
 logger = logging.getLogger("brother-ql-bridge")
 
 
+class _TagAdapter(logging.LoggerAdapter):
+    """Prefixes log messages with a per-printer tag (e.g. '[bench-1] ')."""
+
+    def process(self, msg, kwargs):
+        tag = self.extra.get("tag")
+        return (f"{tag}{msg}" if tag else msg), kwargs
+
+
+def tagged_logger(name=None) -> logging.LoggerAdapter:
+    return _TagAdapter(logger, {"tag": f"[{name}] " if name else ""})
+
+
+def read_serial(dev) -> str | None:
+    """Read a USB device's serial number string, or None if unavailable."""
+    if not getattr(dev, "iSerialNumber", 0):
+        return None
+    try:
+        return usb.util.get_string(dev, dev.iSerialNumber)
+    except (usb.core.USBError, ValueError):
+        return None
+
+
 class PrinterUnavailableError(Exception):
     """No printer found on USB."""
 
@@ -52,8 +74,11 @@ class PrinterDisconnectedError(Exception):
 class USBPrinter:
     """Handles USB communication with the Brother QL printer."""
 
-    def __init__(self, device=None):
+    def __init__(self, device=None, serial=None, name=None):
         self._device_spec = device
+        self._serial = serial
+        self.name = name
+        self.log = tagged_logger(name)
         self.dev = None
         self.ep_out = None
         self.ep_in = None
@@ -68,20 +93,43 @@ class USBPrinter:
         """Attempt to find the USB device. Returns True if found."""
         self.dev = None
 
-        if self._device_spec:
-            if self._device_spec.startswith("usb://"):
-                parts = self._device_spec[6:].split(":")
-                vendor = int(parts[0], 16)
-                product = int(parts[1].split("/")[0], 16)
-                self.dev = usb.core.find(idVendor=vendor, idProduct=product)
+        vendor = BROTHER_VENDOR_ID
+        product = None
+        serial = self._serial
+
+        # Parse a usb://vid:pid[/SERIAL] device spec, if one was provided.
+        if self._device_spec and self._device_spec.startswith("usb://"):
+            parts = self._device_spec[6:].split(":")
+            vendor = int(parts[0], 16)
+            tail = parts[1].split("/")
+            product = int(tail[0], 16)
+            # A serial in the device spec takes precedence, matching brother_ql's
+            # usb://vid:pid/SERIAL convention.
+            if len(tail) > 1 and tail[1]:
+                serial = tail[1]
+
+        find_kwargs = {"idVendor": vendor}
+        if product is not None:
+            find_kwargs["idProduct"] = product
+
+        if serial:
+            # Same-model printers share vid:pid, so enumerate and match by serial.
+            for candidate in usb.core.find(find_all=True, **find_kwargs):
+                if read_serial(candidate) == serial:
+                    self.dev = candidate
+                    break
         else:
-            self.dev = usb.core.find(idVendor=BROTHER_VENDOR_ID)
+            self.dev = usb.core.find(**find_kwargs)
 
         if self.dev is None:
+            if serial:
+                self.log.warning(f"No Brother QL printer with serial {serial} found on USB")
             return False
 
         product_name = PRODUCT_IDS.get(self.dev.idProduct, f"Unknown (0x{self.dev.idProduct:04x})")
-        logger.info(f"Found printer: {product_name}")
+        found_serial = read_serial(self.dev)
+        serial_note = f" (serial {found_serial})" if found_serial else ""
+        self.log.info(f"Found printer: {product_name}{serial_note}")
         return True
 
     def connect(self) -> bool:
@@ -89,7 +137,7 @@ class USBPrinter:
         self.disconnect()
 
         if not self._find_device():
-            logger.warning("No Brother QL printer found on USB")
+            self.log.warning("No Brother QL printer found on USB")
             return False
 
         try:
@@ -97,7 +145,7 @@ class USBPrinter:
             try:
                 if self.dev.is_kernel_driver_active(0):
                     self.dev.detach_kernel_driver(0)
-                    logger.debug("Detached kernel driver")
+                    self.log.debug("Detached kernel driver")
             except (usb.core.USBError, NotImplementedError):
                 pass
 
@@ -123,16 +171,16 @@ class USBPrinter:
             )
 
             if self.ep_out is None:
-                logger.error("Could not find USB OUT endpoint")
+                self.log.error("Could not find USB OUT endpoint")
                 self.disconnect()
                 return False
 
             self._connected = True
-            logger.info("USB connection established")
+            self.log.info("USB connection established")
             return True
 
         except usb.core.USBError as e:
-            logger.error(f"USB connection failed: {e}")
+            self.log.error(f"USB connection failed: {e}")
             self.disconnect()
             return False
 
@@ -168,7 +216,7 @@ class USBPrinter:
                 total_written += written
             return total_written
         except usb.core.USBError as e:
-            logger.error(f"USB write error: {e}")
+            self.log.error(f"USB write error: {e}")
             self.disconnect()
             raise PrinterDisconnectedError(f"Printer disconnected during write: {e}") from e
 
@@ -191,6 +239,8 @@ class PrinterBridge:
         self.printer = printer
         self.host = host
         self.port = port
+        # Share the printer's tagged logger so job lines carry the printer name.
+        self.log = printer.log
         self.server = None
         self.job_count = 0
         self._job_queue = asyncio.Queue()
@@ -204,7 +254,7 @@ class PrinterBridge:
         addr = writer.get_extra_info("peername")
         self.job_count += 1
         job_id = self.job_count
-        logger.info(f"[Job {job_id}] Connection from {addr}")
+        self.log.info(f"[Job {job_id}] Connection from {addr}")
 
         try:
             # Buffer entire job first (Brother raster protocol works best this way)
@@ -218,14 +268,14 @@ class PrinterBridge:
             job_data = b"".join(chunks)
 
             if len(job_data) == 0:
-                logger.warning(f"[Job {job_id}] Skipped: empty job (0 bytes)")
+                self.log.warning(f"[Job {job_id}] Skipped: empty job (0 bytes)")
                 return
 
-            logger.info(f"[Job {job_id}] Received {len(job_data)} bytes, queuing for print...")
+            self.log.info(f"[Job {job_id}] Received {len(job_data)} bytes, queuing for print...")
             await self._job_queue.put((job_id, job_data))
 
         except Exception as e:
-            logger.error(f"[Job {job_id}] Error receiving data: {e}")
+            self.log.error(f"[Job {job_id}] Error receiving data: {e}")
 
         finally:
             writer.close()
@@ -257,30 +307,30 @@ class PrinterBridge:
                 combined_data = b"".join(data for _, data in batch)
 
                 if len(batch) > 1:
-                    logger.info(
+                    self.log.info(
                         f"[Batch] Sending {len(batch)} jobs "
                         f"({job_ids}) as one write ({len(combined_data)} bytes)"
                     )
                 else:
-                    logger.info(
+                    self.log.info(
                         f"[Job {job_ids[0]}] Sending {len(combined_data)} bytes to printer..."
                     )
 
                 try:
                     await self.printer.write(combined_data)
                     for jid in job_ids:
-                        logger.info(f"[Job {jid}] Completed successfully")
+                        self.log.info(f"[Job {jid}] Completed successfully")
                 except PrinterUnavailableError:
                     for jid in job_ids:
-                        logger.warning(f"[Job {jid}] Rejected: no printer connected")
+                        self.log.warning(f"[Job {jid}] Rejected: no printer connected")
                 except PrinterDisconnectedError:
                     for jid in job_ids:
-                        logger.error(f"[Job {jid}] Failed: printer disconnected during print")
+                        self.log.error(f"[Job {jid}] Failed: printer disconnected during print")
 
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"[Batch sender] Unexpected error: {e}")
+                self.log.error(f"[Batch sender] Unexpected error: {e}")
 
     async def start(self):
         """Start the bridge server."""
@@ -291,7 +341,7 @@ class PrinterBridge:
         )
 
         addrs = ", ".join(str(sock.getsockname()) for sock in self.server.sockets)
-        logger.info(f"Bridge server listening on {addrs}")
+        self.log.info(f"Bridge server listening on {addrs}")
 
         async with self.server:
             await self.server.serve_forever()
@@ -309,15 +359,63 @@ class PrinterBridge:
             await self.server.wait_closed()
 
 
+def list_printers():
+    """Print every connected Brother QL printer with its serial and USB address."""
+    devices = list(usb.core.find(find_all=True, idVendor=BROTHER_VENDOR_ID))
+    if not devices:
+        print("No Brother QL printers found on USB.")
+        return
+
+    print(f"Found {len(devices)} Brother printer(s):\n")
+    for dev in devices:
+        model = PRODUCT_IDS.get(dev.idProduct, f"Unknown (0x{dev.idProduct:04x})")
+        serial = read_serial(dev) or "<unavailable>"
+        print(f"  {model}")
+        print(f"    serial : {serial}")
+        print(f"    usb    : bus {dev.bus} address {dev.address} "
+              f"(usb://0x{dev.idVendor:04x}:0x{dev.idProduct:04x})")
+        print()
+
+    print("Add entries to PRINTERS in config.py, e.g.:")
+    print("  PRINTERS = [")
+    for i, dev in enumerate(devices):
+        serial = read_serial(dev) or "REPLACE_ME"
+        print(f'      {{"name": "printer-{i + 1}", "port": {9100 + i}, "serial": "{serial}"}},')
+    print("  ]")
+
+
+def build_bridges(args):
+    """Build (printer, bridge) pairs from config.PRINTERS, or a single legacy bridge."""
+    configured = getattr(config, "PRINTERS", None) or []
+
+    if not configured:
+        # Legacy single-printer mode: CLI args / config defaults.
+        printer = USBPrinter(args.device)
+        return [(printer, PrinterBridge(printer, args.host, args.port))]
+
+    bridges = []
+    for entry in configured:
+        name = entry.get("name")
+        printer = USBPrinter(
+            device=entry.get("device"),
+            serial=entry.get("serial"),
+            name=name,
+        )
+        bridge = PrinterBridge(printer, args.host, entry["port"])
+        bridges.append((printer, bridge))
+    return bridges
+
+
 async def main():
     parser = argparse.ArgumentParser(
-        description="Bridge a USB Brother QL printer to the network"
+        description="Bridge one or more USB Brother QL printers to the network"
     )
     parser.add_argument(
         "-p", "--port",
         type=int,
         default=config.TCP_PORT,
-        help=f"TCP port to listen on (default: {config.TCP_PORT})"
+        help=f"TCP port for single-printer mode (default: {config.TCP_PORT}). "
+             "Ignored when config.PRINTERS is set."
     )
     parser.add_argument(
         "-H", "--host",
@@ -328,6 +426,11 @@ async def main():
         "-d", "--device",
         default=config.USB_DEVICE,
         help="USB device (e.g., usb://0x04f9:0x2028). Auto-detect if not specified"
+    )
+    parser.add_argument(
+        "-l", "--list",
+        action="store_true",
+        help="List connected Brother QL printers (with serials) and exit"
     )
     parser.add_argument(
         "-v", "--verbose",
@@ -344,32 +447,40 @@ async def main():
         datefmt="%Y-%m-%d %H:%M:%S"
     )
 
-    # Initialize printer (never exits — printer may appear later)
-    printer = USBPrinter(args.device)
-    if printer.connect():
-        logger.info("Printer ready")
-    else:
-        logger.warning("No printer detected at startup — will retry on first print job")
+    if args.list:
+        list_printers()
+        return
 
-    # Create and run bridge
-    bridge = PrinterBridge(printer, args.host, args.port)
+    bridges = build_bridges(args)
+    logger.info(f"Starting {len(bridges)} printer bridge(s)")
 
-    # Handle shutdown signals
+    # Connect each printer (never exits — printers may appear later)
+    for printer, _ in bridges:
+        if printer.connect():
+            printer.log.info("Printer ready")
+        else:
+            printer.log.warning(
+                "No printer detected at startup — will retry on first print job"
+            )
+
+    # Handle shutdown signals: stop every bridge.
     loop = asyncio.get_event_loop()
 
     def shutdown():
         logger.info("Shutting down...")
-        loop.create_task(bridge.stop())
+        for _, bridge in bridges:
+            loop.create_task(bridge.stop())
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, shutdown)
 
     try:
-        await bridge.start()
+        await asyncio.gather(*(bridge.start() for _, bridge in bridges))
     except asyncio.CancelledError:
         pass
     finally:
-        printer.close()
+        for printer, _ in bridges:
+            printer.close()
         logger.info("Bridge stopped")
 
 

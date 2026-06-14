@@ -18,3 +18,6 @@ uv.lock
 # OS
 .DS_Store
 Thumbs.db
+
+# Per-host config overrides (printer serial→port map differs per Pi)
+config_local.py

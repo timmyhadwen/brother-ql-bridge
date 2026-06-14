@@ -7,6 +7,8 @@ A TCP-to-USB bridge that exposes a USB-connected Brother QL label printer on the
 - Listens on TCP port 9100 (standard raw printing port)
 - Receives print jobs from network clients
 - Forwards the raw Brother raster data to a USB-connected QL printer
+- Optionally drives **several USB printers from one Pi**, one TCP port per printer
+  (see [Multiple Printers on One Pi](#multiple-printers-on-one-pi))
 
 ## Supported Printers
 
@@ -132,29 +134,85 @@ Edit `config.py` to customize:
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `TCP_HOST` | `0.0.0.0` | Listen address (0.0.0.0 = all interfaces) |
-| `TCP_PORT` | `9100` | TCP port for incoming print jobs |
+| `TCP_PORT` | `9100` | TCP port for incoming print jobs (single-printer mode) |
 | `USB_DEVICE` | `None` | USB device path (None = auto-detect) |
+| `PRINTERS` | `[]` | Multi-printer map (empty = single-printer mode). See below. |
 | `PRINTER_MODEL` | `QL-570` | Printer model for compatibility |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
+
+## Multiple Printers on One Pi
+
+A single Pi can serve several USB printers — each printer gets its own TCP port
+(9100, 9101, 9102, …). Clients (e.g. InvenTree) point at the same IP but a different
+port per printer.
+
+Because identical models share the same USB vendor/product ID, each printer is pinned
+to its port by **USB serial number**. This mapping survives unplugging and replugging
+into any USB socket.
+
+### Step 1: Discover serials
+
+Plug in all printers and run:
+
+```bash
+python bridge.py --list
+```
+
+This prints each connected printer's model, serial, and USB address, along with a
+ready-to-paste `PRINTERS` block.
+
+### Step 2: Configure
+
+The serial→port mapping differs per Pi, so set it in an **untracked** `config_local.py`
+rather than in `config.py`. This survives the nightly auto-update (`git reset --hard`),
+which would otherwise wipe edits to the tracked `config.py`.
+
+```bash
+cp config_local.py.example config_local.py
+# then edit config_local.py with this Pi's serials/ports
+```
+
+```python
+# config_local.py
+PRINTERS = [
+    {"name": "bench-1", "port": 9100, "serial": "000G0Z123456"},
+    {"name": "bench-2", "port": 9101, "serial": "000G0Z654321"},
+]
+```
+
+Anything defined in `config_local.py` overrides `config.py`. Leave it absent (or
+`PRINTERS = []`) for the original single-printer behaviour.
+
+The same `brother-ql-bridge` systemd service runs all of them — no extra services
+needed. Logs are prefixed with each printer's `name` (e.g. `[bench-1] [Job 3] Completed`).
+Each printer reconnects independently, so one printer being unplugged doesn't affect
+the others.
 
 ## Command Line Options
 
 ```
-python bridge.py [-h] [-p PORT] [-H HOST] [-d DEVICE] [-v]
+python bridge.py [-h] [-p PORT] [-H HOST] [-d DEVICE] [-l] [-v]
 
 Options:
-  -p, --port PORT      TCP port (default: 9100)
+  -p, --port PORT      TCP port for single-printer mode (default: 9100)
   -H, --host HOST      Bind address (default: 0.0.0.0)
   -d, --device DEVICE  USB device (e.g., usb://0x04f9:0x2028)
+  -l, --list           List connected Brother QL printers (with serials) and exit
   -v, --verbose        Enable debug logging
 ```
+
+When `config.PRINTERS` is set, `--port` and `--device` are ignored — the per-printer
+config in `config.py` is used instead.
 
 ## Using with InvenTree
 
 Configure InvenTree's Brother label plugin with:
 - **IP Address**: Your Raspberry Pi's IP address
-- **Port**: 9100 (or your configured port)
+- **Port**: 9100 (or the port for the specific printer, e.g. 9101 for the second printer)
 - **Model**: Your printer model (e.g., QL-570)
+
+For multiple printers, create one InvenTree printer config per printer, all using the
+same IP but each pointing at that printer's port.
 
 ## Troubleshooting
 

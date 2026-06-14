@@ -1,0 +1,18 @@
+"""Per-host overrides for Brother QL Bridge (example).
+
+Copy this file to `config_local.py` on each Pi and fill in that Pi's printers.
+`config_local.py` is gitignored, so it survives the nightly auto-update
+(`git reset --hard origin/main`) — unlike config.py.
+
+Discover the serial of each connected printer with:
+
+    python bridge.py --list
+
+Anything defined here overrides the matching setting in config.py.
+"""
+
+# One TCP port per printer; pin each to a physical unit by its USB serial.
+PRINTERS = [
+    {"name": "printer-1", "port": 9100, "serial": "000G0Z123456"},
+    {"name": "printer-2", "port": 9101, "serial": "000G0Z654321"},
+]
